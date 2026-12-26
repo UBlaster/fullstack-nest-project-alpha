@@ -1,0 +1,12 @@
+{
+	"preset": "./jest-e2e.json",
+	"testMatch": ["**/background-export*.e2e-spec.ts", "**/rabbitmq-exports.e2e-spec.ts"],
+	"transform": {
+		"^.+\\.(t|j)s$": [
+			"ts-jest",
+			{
+				"tsconfig": "<rootDir>/tsconfig.task6.json"
+			}
+		]
+	}
+}

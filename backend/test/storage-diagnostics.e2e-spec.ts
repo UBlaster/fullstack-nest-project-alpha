@@ -1,13 +1,5 @@
-import { Readable } from 'node:stream';
 import { Logger } from '@nestjs/common';
-import {
-	CompleteMultipartUploadCommand,
-	CreateMultipartUploadCommand,
-	HeadObjectCommand,
-	ListObjectsV2Command,
-	S3Client,
-	UploadPartCommand,
-} from '@aws-sdk/client-s3';
+import { HeadObjectCommand, ListObjectsV2Command, S3Client } from '@aws-sdk/client-s3';
 import { S3ObjectStorageService } from '../src/storage/s3-object-storage.service';
 
 describe('S3 adapter diagnostics (real SDK/presigner, no network/database)', () => {
@@ -106,31 +98,5 @@ describe('S3 adapter diagnostics (real SDK/presigner, no network/database)', () 
 		const entries = logged.mock.calls.map(([entry]) => JSON.parse(entry));
 		expect(new Set(entries.map((entry) => entry.requestId)).size).toBe(1);
 		expect(entries.map((entry) => entry.operation)).toEqual(['ListObjectsV2', 'ListObjectsV2']);
-	});
-
-	it('correlates multipart commands while retaining the existing AWS Upload transport', async () => {
-		jest.spyOn(client, 'send').mockImplementation(async (command) => {
-			const $metadata = { httpStatusCode: 200, requestId: 'aws-upload', attempts: 1 };
-			if (command instanceof CreateMultipartUploadCommand)
-				return { UploadId: 'upload-id', $metadata };
-			if (command instanceof UploadPartCommand) return { ETag: 'etag', $metadata };
-			if (command instanceof CompleteMultipartUploadCommand) return { $metadata };
-			throw new Error('unexpected S3 command');
-		});
-		await storage.uploadStream({
-			objectKey: 'private-export-key',
-			body: Readable.from([Buffer.alloc(6 * 1024 * 1024)]),
-			contentType: 'text/csv',
-			signal: new AbortController().signal,
-		});
-		const entries = logged.mock.calls.map(([entry]) => JSON.parse(entry));
-		expect(entries.map((entry) => entry.operation)).toEqual([
-			'CreateMultipartUpload',
-			'UploadPart',
-			'UploadPart',
-			'CompleteMultipartUpload',
-		]);
-		expect(new Set(entries.map((entry) => entry.requestId)).size).toBe(1);
-		expect(JSON.stringify(entries)).not.toMatch(/private|Body|UploadId/);
 	});
 });

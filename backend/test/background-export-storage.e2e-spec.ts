@@ -1,4 +1,5 @@
 import { Readable } from 'node:stream';
+import { Logger } from '@nestjs/common';
 import {
 	AbortMultipartUploadCommand,
 	CompleteMultipartUploadCommand,
@@ -35,6 +36,33 @@ describe('Task 6 streaming storage (real AWS Upload, no network)', () => {
 	afterEach(() => {
 		client.destroy();
 		jest.restoreAllMocks();
+	});
+
+	it('correlates multipart commands while retaining the existing AWS Upload transport', async () => {
+		const logged = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+		jest.spyOn(client, 'send').mockImplementation(async (command) => {
+			const $metadata = { httpStatusCode: 200, requestId: 'aws-upload', attempts: 1 };
+			if (command instanceof CreateMultipartUploadCommand)
+				return { UploadId: 'upload-id', $metadata };
+			if (command instanceof UploadPartCommand) return { ETag: 'etag', $metadata };
+			if (command instanceof CompleteMultipartUploadCommand) return { $metadata };
+			throw new Error('unexpected S3 command');
+		});
+		await storage.uploadStream({
+			objectKey: 'private-export-key',
+			body: Readable.from([Buffer.alloc(6 * 1024 * 1024)]),
+			contentType: 'text/csv',
+			signal: new AbortController().signal,
+		});
+		const entries = logged.mock.calls.map(([entry]) => JSON.parse(entry));
+		expect(entries.map((entry) => entry.operation)).toEqual([
+			'CreateMultipartUpload',
+			'UploadPart',
+			'UploadPart',
+			'CompleteMultipartUpload',
+		]);
+		expect(new Set(entries.map((entry) => entry.requestId)).size).toBe(1);
+		expect(JSON.stringify(entries)).not.toMatch(/private|Body|UploadId/);
 	});
 
 	it('does not start a request for an already cancelled upload', async () => {

@@ -43,11 +43,17 @@ Guide `06-background-jobs-retries-and-dlq-primer.md`.
 
 ## Тесты и проверки
 
-- Сохранены все тесты Task 6: background export API/worker/storage/orphans/shutdown,
-  processor, RabbitMQ transport и opt-in Yandex acceptance. Их imports и строгие
-  проверки намеренно требуют будущую реализацию; до неё общий E2E не обещает зелёный результат.
-- `tsconfig.json` и `tsconfig.build.json` собирают приложение отдельно от тестов.
-  Jest использует строгий `backend/test/tsconfig.json`; skip/stubs для скрытия отсутствующего кода не добавлены.
+- Из `backend` запускайте готовую базу через `npm run test:e2e -- --runInBand`.
+  Типы этих тестов проверяет `npx tsc --noEmit -p test/tsconfig.json`.
+  В обычном наборе остались четыре проверки диагностики S3 без сети и отдельный
+  `object-storage.e2e-spec.ts`, для полного прогона которого нужен тестовый бакет Yandex.
+- Приёмка Task 6 запускается отдельно из `backend` после реализации фонового экспорта.
+  Команда `npx jest --config test/jest-task6.json --runInBand` выбирает
+  `background-export*.e2e-spec.ts` и `rabbitmq-exports.e2e-spec.ts`.
+  В `background-export-storage.e2e-spec.ts` проверяется и диагностика multipart-загрузки
+  через `uploadStream`. Строгая проверка типов — `npx tsc --noEmit -p test/tsconfig.task6.json`.
+  До реализации эти проверки выявляют отсутствующие модули и методы. Yandex acceptance
+  требует отдельного включения.
 - `test-config.ts` изолирует тестовые значения ConfigService от process.env.
 - Backend/frontend build, обычный typecheck приложения, lint затронутого кода и оба
   Compose-конфига проверены с сохранёнными тестами и без реализации Task 6.
