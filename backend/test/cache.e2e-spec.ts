@@ -7,7 +7,7 @@ import * as request from 'supertest';
 import { AppModule } from '../src/app.module';
 import { CacheModule } from '../src/cache/cache.module';
 import { CacheService, ttlWithJitter } from '../src/cache/cache.service';
-import { REDIS_CLIENT } from '../src/cache/cache.tokens';
+import { CACHE_CONFIG, REDIS_CLIENT } from '../src/cache/cache.tokens';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { createAppValidationPipe } from '../src/validation.pipe';
 
@@ -224,7 +224,12 @@ describeWithRedis('Task 4 Redis cache-aside (e2e)', () => {
 
 		try {
 			await expect(
-				cache.remember(key, cache.projectsTtlSeconds, async () => ['db']),
+				cache.remember(
+					key,
+					cache.projectsTtlSeconds,
+					async () => ['db'],
+					(v): v is string[] => Array.isArray(v) && v.every((item) => typeof item === 'string'),
+				),
 			).resolves.toEqual(['db']);
 			expect(del).not.toHaveBeenCalled();
 		} finally {
@@ -252,6 +257,92 @@ describeWithRedis('Task 4 Redis cache-aside (e2e)', () => {
 			del.mockRestore();
 		}
 	});
+
+	it('falls back when an established connection stops replying and closes the stalled socket', async () => {
+		const client = redis.duplicate();
+		const isolated = new CacheService(client, app.get(CACHE_CONFIG));
+		try {
+			await client.connect();
+			expect(client.status).toBe('ready');
+			expect(client.options).toMatchObject({ commandTimeout: 500, socketTimeout: 1000 });
+			const ended = new Promise<void>((resolve) => client.once('end', resolve));
+			// Suppress replies on this connection only. Other clients keep serving requests.
+			const timeout = expect(client.call('CLIENT', 'REPLY', 'OFF')).rejects.toThrow(
+				'Command timed out',
+			);
+			const load = jest.fn(() => prisma.project.count({ where: { workspaceId: ids.workspace } }));
+			const read = isolated.remember('task4:stalled', 60, load, (v) => typeof v === 'number');
+			await Promise.all([expect(read).resolves.toBe(1), timeout]);
+			expect(load).toHaveBeenCalledTimes(1);
+			await ended;
+			expect(client.status).toBe('end');
+		} finally {
+			await isolated.onModuleDestroy();
+		}
+	});
+
+	it('refills invalid project arrays and rejects a different workspace on a hit', async () => {
+		const key = await rememberProjectKey();
+		const { body: expected } = await listProjects(ownerToken).expect(200);
+		const [project] = expected;
+		expect(project.id).toBe(ids.project);
+		for (const invalid of [
+			null,
+			{},
+			[null],
+			[{ ...project, workspaceId: ids.foreignWorkspace }],
+			[{ ...project, status: 'OTHER' }],
+			[{ ...project, createdAt: 'invalid' }],
+			[{ ...project, _count: { documents: -1 } }],
+			[{ ...project, createdBy: { name: 'Owner', email: 'private' } }],
+		]) {
+			await redis.set(key, JSON.stringify(invalid), 'EX', 60);
+			await listProjects(viewerToken).expect(200, expected);
+			expect(JSON.parse((await redis.get(key)) ?? 'null')).toEqual(expected);
+		}
+	});
+
+	it('refills search results with malformed fields, unexpected data or too many rows', async () => {
+		const q = 'Orchid quantum manual';
+		const key = await rememberSearchKey(q, 1);
+		const { body: expected } = await searchDocuments(ownerToken, q, 1).expect(200);
+		const [document] = expected;
+		expect(document.id).toBe(ids.document);
+		for (const invalid of [
+			[document, document],
+			[{ ...document, author: { name: 42 } }],
+			[{ ...document, updatedAt: null }],
+			[{ ...document, score: '1' }],
+			[{ ...document, status: 'OTHER' }],
+			[{ ...document, content: 'unexpected' }],
+		]) {
+			await redis.set(key, JSON.stringify(invalid), 'EX', 60);
+			await searchDocuments(memberToken, q, 1).expect(200, expected);
+			expect(JSON.parse((await redis.get(key)) ?? 'null')).toEqual(expected);
+		}
+	});
+
+	it.each([false, true])(
+		'validates reads after a miss when lock contention is %s',
+		async (busy) => {
+			const key = await rememberProjectKey();
+			const lock = `${key}:lock`;
+			await redis.set(key, '123', 'EX', 60);
+			if (busy) await redis.set(lock, 'other-client', 'EX', 10);
+			const get = jest.spyOn(redis, 'get').mockResolvedValueOnce(null);
+			const load = jest.fn(async () => 'fresh');
+			try {
+				await expect(cache.remember(key, 60, load, (v) => typeof v === 'string')).resolves.toBe(
+					'fresh',
+				);
+				expect(load).toHaveBeenCalledTimes(1);
+				expect(await redis.get(lock)).toBe(busy ? 'other-client' : null);
+			} finally {
+				get.mockRestore();
+				await redis.del(key, lock);
+			}
+		},
+	);
 
 	it('uses distinct tenant, version and canonical search keys', () => {
 		const base = { q: 'Orchid quantum manual', limit: 20, offset: 0 };
