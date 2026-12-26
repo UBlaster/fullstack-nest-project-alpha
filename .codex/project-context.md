@@ -21,6 +21,17 @@
   OutboxEvent и отдельный worker. Private files, sync/async metadata CSV — S3.
   Эти контракты, author/project и nested documents нужно сохранить.
 
+## Redis в стартовой базе
+
+- Списки проектов и поиск проверяют JSON через `cache.validators.ts` при каждом чтении.
+  Неверная структура даёт промах. Даты в ответах обоих путей имеют формат ISO.
+- Таймаут команды — 500 мс, сокета — 1000 мс. После обрыва действует пауза 1000 мс.
+  Nest вызывает shutdown hooks. На `quit()` и `end` вместе отведено 500 мс,
+  при сбое вызывается `disconnect()`.
+- Проверки в `backend/test/cache.e2e-spec.ts` и `cache-lifecycle.e2e-spec.ts`.
+  Для отдельной проверки отказа подключения задайте `TASK4_REDIS_DOWN=true`
+  и адрес недоступного тестового Redis.
+
 ## Цель и ориентиры
 
 - Task 7 — поэтапно перенести Document.content в обязательный Document.body

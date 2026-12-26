@@ -2,6 +2,7 @@ import { BadRequestException, Injectable } from '@nestjs/common';
 import { DocumentStatus } from '@prisma/client';
 import { AccessPolicyService } from '../access/access-policy.service';
 import { CacheService } from '../cache/cache.service';
+import { isCachedSearch } from '../cache/cache.validators';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateDocumentDto } from './dto/create-document.dto';
 import { SearchDocumentsQueryDto } from './dto/search-documents-query.dto';
@@ -82,7 +83,7 @@ export class DocumentsService {
 				projectId: row.projectId,
 				title: row.title,
 				status: row.status,
-				updatedAt: row.updatedAt,
+				updatedAt: row.updatedAt.toISOString(),
 				author: { name: row.authorName },
 				score: row.score,
 			}));
@@ -90,7 +91,9 @@ export class DocumentsService {
 		const version = await this.cache.getWorkspaceVersion(workspaceId);
 		if (version === null) return load();
 		const key = this.cache.searchKey(workspaceId, version, dto);
-		return this.cache.remember(key, this.cache.searchTtlSeconds, load);
+		return this.cache.remember(key, this.cache.searchTtlSeconds, load, (value) =>
+			isCachedSearch(value, dto.limit),
+		);
 	}
 
 	async list(userId: string, projectId: string) {
