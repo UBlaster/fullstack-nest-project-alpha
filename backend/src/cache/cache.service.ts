@@ -12,11 +12,9 @@ if redis.call('get', KEYS[1]) == ARGV[1] then
 end
 return 0`;
 
-interface CacheRead<T> {
-	available: boolean;
-	hit: boolean;
-	value?: T;
-}
+type CacheRead<T> = { available: boolean; hit: false } | { available: true; hit: true; value: T };
+
+type CacheValidator<T> = (value: unknown) => value is T;
 
 const connectionCooldownMs = 1000;
 const shutdownTimeoutMs = 500;
@@ -42,6 +40,7 @@ export class CacheService implements OnModuleDestroy {
 	private readonly logger = new Logger(CacheService.name);
 	private connectionPromise: Promise<boolean> | null = null;
 	private unavailableUntil = 0;
+	private stopping = false;
 	private readonly lastFailureLogAt = new Map<string, number>();
 
 	constructor(
@@ -49,6 +48,7 @@ export class CacheService implements OnModuleDestroy {
 		@Inject(CACHE_CONFIG) private readonly config: CacheConfig,
 	) {
 		this.redis?.on('error', this.handleClientError);
+		this.redis?.on('end', this.handleClientEnd);
 	}
 
 	get projectsTtlSeconds() {
@@ -104,13 +104,18 @@ export class CacheService implements OnModuleDestroy {
 		}
 	}
 
-	async remember<T>(key: string, ttlSeconds: number, load: () => Promise<T>): Promise<T> {
+	async remember<T>(
+		key: string,
+		ttlSeconds: number,
+		load: () => Promise<T>,
+		isValid: CacheValidator<T>,
+	): Promise<T> {
 		if (!this.config.enabled || !this.redis) return load();
 
-		const firstRead = await this.read<T>(key);
+		const firstRead = await this.read(key, isValid);
 		const result = !firstRead.available ? 'unavailable' : firstRead.hit ? 'hit' : 'miss';
 		cacheLookups.add(1, { namespace: keyNamespace(key), result });
-		if (firstRead.hit) return firstRead.value as T;
+		if (firstRead.hit) return firstRead.value;
 		if (!firstRead.available) return load();
 
 		const lockKey = `${key}:lock`;
@@ -127,8 +132,8 @@ export class CacheService implements OnModuleDestroy {
 
 		if (acquired === 'OK') {
 			try {
-				const secondRead = await this.read<T>(key);
-				if (secondRead.hit) return secondRead.value as T;
+				const secondRead = await this.read(key, isValid);
+				if (secondRead.hit) return secondRead.value;
 
 				const value = await load();
 				await this.write(key, value, ttlSeconds);
@@ -140,8 +145,8 @@ export class CacheService implements OnModuleDestroy {
 
 		for (let attempt = 0; attempt < 3; attempt += 1) {
 			await delay(75 * (attempt + 1));
-			const retry = await this.read<T>(key);
-			if (retry.hit) return retry.value as T;
+			const retry = await this.read(key, isValid);
+			if (retry.hit) return retry.value;
 			if (!retry.available) return load();
 		}
 
@@ -149,24 +154,24 @@ export class CacheService implements OnModuleDestroy {
 	}
 
 	async onModuleDestroy() {
-		this.unavailableUntil = Number.POSITIVE_INFINITY;
-		if (!this.redis) return;
+		this.stopping = true;
+		const redis = this.redis;
+		if (!redis) return;
 
 		try {
-			if (this.redis.status === 'ready') {
-				await this.quitWithTimeout();
-				return;
+			if (redis.status === 'end') return;
+			if (redis.status === 'ready') {
+				await this.quitWithTimeout(redis);
+			} else {
+				redis.disconnect();
 			}
-		} catch (error) {
-			this.logFailure('graceful shutdown', error);
 		} finally {
-			this.redis.off('error', this.handleClientError);
+			redis.off('error', this.handleClientError);
+			redis.off('end', this.handleClientEnd);
 		}
-
-		this.redis.disconnect();
 	}
 
-	private async read<T>(key: string): Promise<CacheRead<T>> {
+	private async read<T>(key: string, isValid: CacheValidator<T>): Promise<CacheRead<T>> {
 		if (!(await this.ensureConnected())) return { available: false, hit: false };
 
 		let raw: string | null | undefined;
@@ -180,12 +185,14 @@ export class CacheService implements OnModuleDestroy {
 		if (raw === null || raw === undefined) return { available: true, hit: false };
 
 		try {
-			return { available: true, hit: true, value: JSON.parse(raw) as T };
+			const value: unknown = JSON.parse(raw);
+			if (isValid(value)) return { available: true, hit: true, value };
 		} catch (error) {
 			this.logFailure('JSON parse', error);
-			await this.deleteCorruptedKey(key);
-			return { available: true, hit: false };
 		}
+
+		await this.deleteCorruptedKey(key);
+		return { available: true, hit: false };
 	}
 
 	private async write<T>(key: string, value: T, ttlSeconds: number) {
@@ -244,6 +251,12 @@ export class CacheService implements OnModuleDestroy {
 		this.logger.warn(`Cache ${operation} failed`);
 	}
 
+	private readonly handleClientEnd = () => {
+		// A socket timeout from an interrupted command must expire before we reconnect.
+		const socketTimeout = this.redis?.options.socketTimeout ?? 0;
+		this.unavailableUntil = Date.now() + Math.max(connectionCooldownMs, socketTimeout);
+	};
+
 	private readonly handleClientError = (error: unknown) => {
 		this.logFailure('client connection', error);
 	};
@@ -256,23 +269,38 @@ export class CacheService implements OnModuleDestroy {
 		}
 	}
 
-	private async quitWithTimeout() {
-		if (!this.redis) return;
-		let timeout: NodeJS.Timeout | undefined;
-		const timedOut = new Promise<never>((_resolve, reject) => {
-			timeout = setTimeout(() => reject(new Error('Redis shutdown timed out')), shutdownTimeoutMs);
-			timeout.unref();
+	private async quitWithTimeout(redis: Redis) {
+		// QUIT can resolve before the socket closes. Subscribe before sending it.
+		let onEnd!: () => void;
+		const ended = new Promise<void>((resolve) => {
+			onEnd = resolve;
+			redis.once('end', onEnd);
+		});
+		let timer: NodeJS.Timeout | undefined;
+		const deadline = new Promise<'timeout'>((resolve) => {
+			timer = setTimeout(() => resolve('timeout'), shutdownTimeoutMs);
 		});
 
 		try {
-			await Promise.race([this.redis.quit(), timedOut]);
+			try {
+				const result = await Promise.race([Promise.all([redis.quit(), ended]), deadline]);
+				if (result !== 'timeout') return;
+				this.logFailure('graceful shutdown', new Error('Redis shutdown timed out'));
+			} catch (error) {
+				this.logFailure('graceful shutdown', error);
+			}
+
+			redis.disconnect();
+			// A failed QUIT can leave time to observe the forced close, too.
+			await Promise.race([ended, deadline]);
 		} finally {
-			if (timeout) clearTimeout(timeout);
+			clearTimeout(timer);
+			redis.off('end', onEnd);
 		}
 	}
 
 	private async ensureConnected() {
-		if (!this.redis) return false;
+		if (this.stopping || !this.redis) return false;
 		if (this.redis.status === 'ready') return true;
 		if (Date.now() < this.unavailableUntil) return false;
 		if (this.connectionPromise) return this.connectionPromise;

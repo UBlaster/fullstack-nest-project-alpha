@@ -17,6 +17,17 @@
   API и worker передают W3C контекст через RabbitMQ. `obs:up` использует группу
   `nest-fullstack-project` с тестовой БД `task9_observability_test`.
 
+## Redis в стартовой базе
+
+- Списки проектов и поиск проверяют JSON через `cache.validators.ts` при каждом чтении.
+  Неверная структура даёт промах. Даты в ответах обоих путей имеют формат ISO.
+- Таймаут команды — 500 мс, сокета — 1000 мс. После обрыва действует пауза 1000 мс.
+  Nest вызывает shutdown hooks. На `quit()` и `end` вместе отведено 500 мс,
+  при сбое вызывается `disconnect()`. API завершает OpenTelemetry через OnApplicationShutdown.
+- Проверки в `backend/test/cache.e2e-spec.ts` и `cache-lifecycle.e2e-spec.ts`.
+  Для отдельной проверки отказа подключения задайте `TASK4_REDIS_DOWN=true`
+  и адрес недоступного тестового Redis.
+
 ## Задача и проверки
 
 - Предстоит добавить versioned document pipeline и гибридный поиск по активным версиям.

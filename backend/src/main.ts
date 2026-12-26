@@ -1,14 +1,22 @@
 import { shutdownTelemetry } from './instrumentation';
 import 'reflect-metadata';
-import { Logger } from '@nestjs/common';
+import { Logger, Module, OnApplicationShutdown } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { AppModule } from './app.module';
 import { createAppValidationPipe } from './validation.pipe';
 import { appLogger, configureObservability } from './observability/http';
 
+@Module({ imports: [AppModule] })
+class ApiModule implements OnApplicationShutdown {
+	onApplicationShutdown() {
+		return shutdownTelemetry();
+	}
+}
+
 async function bootstrap() {
-	const app = await NestFactory.create(AppModule, { rawBody: true, logger: appLogger });
+	const app = await NestFactory.create(ApiModule, { rawBody: true, logger: appLogger });
+	app.enableShutdownHooks();
 	configureObservability(app);
 
 	app.enableCors({
@@ -24,20 +32,6 @@ async function bootstrap() {
 	SwaggerModule.setup('api/docs', app, swaggerDocument);
 
 	await app.listen(process.env.PORT || 3000, '0.0.0.0');
-	let stopping = false;
-	const close = () => {
-		if (stopping) return;
-		stopping = true;
-		void app
-			.close()
-			.finally(shutdownTelemetry)
-			.catch(() => {
-				appLogger.error('API shutdown failed', 'Lifecycle');
-				process.exitCode = 1;
-			});
-	};
-	process.once('SIGTERM', close);
-	process.once('SIGINT', close);
 	new Logger('Release').log(
 		JSON.stringify({
 			event: 'release_started',
