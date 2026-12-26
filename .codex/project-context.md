@@ -21,6 +21,17 @@ React/Vite frontend с workspace → project → document и tenant isolation.
 - Локальная отладка API и безопасная S3-диагностика сохранены; настройки —
   `docker-compose.debug.yml`, `.vscode/launch.json` и `DEBUG.md`.
 
+## Redis в стартовой базе
+
+- Списки проектов и поиск проверяют JSON через `cache.validators.ts` при каждом чтении.
+  Неверная структура даёт промах. Даты в ответах обоих путей имеют формат ISO.
+- Таймаут команды — 500 мс, сокета — 1000 мс. После обрыва действует пауза 1000 мс.
+  Nest вызывает shutdown hooks. На `quit()` и `end` вместе отведено 500 мс,
+  при сбое вызывается `disconnect()`.
+- Проверки в `backend/test/cache.e2e-spec.ts` и `cache-lifecycle.e2e-spec.ts`.
+  Для отдельной проверки отказа подключения задайте `TASK4_REDIS_DOWN=true`
+  и адрес недоступного тестового Redis.
+
 ## Текущая задача
 
 Реализовать Task 6 — фоновые CSV jobs и отдельный worker с RabbitMQ.

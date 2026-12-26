@@ -57,6 +57,8 @@ function enabledValue(value: string | undefined) {
 					enableReadyCheck: true,
 					maxRetriesPerRequest: 1,
 					connectTimeout: 500,
+					commandTimeout: 500,
+					socketTimeout: 1000,
 					retryStrategy: () => null,
 				});
 				return redis;
