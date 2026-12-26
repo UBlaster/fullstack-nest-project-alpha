@@ -2,6 +2,7 @@ import { BadRequestException, Injectable } from '@nestjs/common';
 import { ProjectStatus } from '@prisma/client';
 import { AccessPolicyService } from '../access/access-policy.service';
 import { CacheService } from '../cache/cache.service';
+import { isCachedProjects } from '../cache/cache.validators';
 import { toDocumentResponse } from '../documents/document-response.mapper';
 import { documentResponseSelect } from '../documents/document-response.select';
 import { PrismaService } from '../prisma/prisma.service';
@@ -29,8 +30,8 @@ export class ProjectsService {
 
 	async listByWorkspace(userId: string, workspaceId: string) {
 		await this.accessPolicy.requireWorkspace(userId, workspaceId, 'view', 'project');
-		const load = () =>
-			this.prisma.project.findMany({
+		const load = async () => {
+			const projects = await this.prisma.project.findMany({
 				where: { workspaceId },
 				include: {
 					_count: { select: { documents: true } },
@@ -38,10 +39,18 @@ export class ProjectsService {
 				},
 				orderBy: { updatedAt: 'desc' },
 			});
+			return projects.map((project) => ({
+				...project,
+				createdAt: project.createdAt.toISOString(),
+				updatedAt: project.updatedAt.toISOString(),
+			}));
+		};
 		const version = await this.cache.getWorkspaceVersion(workspaceId);
 		if (version === null) return load();
 		const key = this.cache.projectsKey(workspaceId, version);
-		return this.cache.remember(key, this.cache.projectsTtlSeconds, load);
+		return this.cache.remember(key, this.cache.projectsTtlSeconds, load, (value) =>
+			isCachedProjects(value, workspaceId),
+		);
 	}
 
 	async get(userId: string, projectId: string) {
